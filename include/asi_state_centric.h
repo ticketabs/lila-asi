@@ -2,7 +2,7 @@
 #define LILA_ASI_STATE_CENTRIC_H
 
 /*
- * Exp E06: State-Centric C11 Runtime Extensions for ASI v2.4 (with Sieve)
+ * Anchor (Exp E06): State-Centric C11 Runtime Extensions for ASI v2.4+
  *
  * 1. Multi-Slot Copy-on-Write Forkable State Tree ("ASITREE1", up to 16 live slots)
  *    with Per-Branch Provenance tags (ACTIVE | COMMITTED | ABANDONED + SHA-256 trajectory).
@@ -23,6 +23,7 @@ extern "C" {
  * 1. Multi-Slot Forkable State Tree (ASITREE1) & Per-Branch Provenance
  * ========================================================================= */
 
+#define ASI_ANCHOR_WORKING_NAME       "Anchor"
 #define ASI_STATE_TREE_MAGIC          "ASITREE1"
 #define ASI_STATE_TREE_MAX_SLOTS      16U
 #define ASI_STATE_TREE_KV_PAGE_TOKENS 16U

@@ -11,6 +11,13 @@ extern "C" {
 
 #define LILA_ASI_NUMERICS_VERSION 2U
 
+/* Official promoted feature codenames */
+#define ASI_FEATURE_SIEVE_NAME      "Sieve"      /* Exp E03 + Exp 8B: two-stage vocab screening */
+#define ASI_FEATURE_RAIL_NAME       "Rail"       /* Exp E05: <tool_call> DFA + sparse lm_head + fast-forward */
+#define ASI_FEATURE_ANCHOR_NAME     "Anchor"     /* Exp E06: CoW ASITREE1 state tree + WAL + confidence API */
+#define ASI_FEATURE_TORRENT_NAME    "Torrent"    /* Exp E07: Q4_REPACK/Q3_SPLITLUT + BLIS + THP + B<=2 spec */
+#define ASI_FEATURE_CHUNKWY16_NAME  "ChunkWY-16" /* Exp 8G: L1-fused DeltaNet prefill */
+
 typedef struct LilaAsiModel LilaAsiModel;
 typedef struct LilaAsiSession LilaAsiSession;
 
@@ -141,6 +148,36 @@ ASI_API int lila_asi_requant_q3_splitlut(const float *src_f32,
                                          int search_steps,
                                          uint8_t *dst);
 
+/* Pure C11 O(N) Hash-Accelerated BPE Tokenizer (Exp 8D promoted).
+ * Wave 2B: lila_asi_tok_create_from_json also auto-detects SentencePiece Unigram vocabularies
+ * (Llama-2/Gemma/Mistral style: "model_type":"spm", "scores" without "merges", or HF "Unigram")
+ * and encodes them with exact Viterbi DP + U+2581 spaces + <0xNN> byte fallback. */
+typedef struct LilaAsiTokenizer LilaAsiTokenizer;
+
+#define LILA_ASI_TOK_ENCODE_RAW                0u
+#define LILA_ASI_TOK_ENCODE_SPECIALS           1u
+#define LILA_ASI_TOK_ENCODE_ASSISTANT_SPECIALS 2u
+
+ASI_API LilaAsiTokenizer *lila_asi_tok_create(const LilaAsiModel *model);
+ASI_API LilaAsiTokenizer *lila_asi_tok_create_from_json(const char *json, size_t json_len);
+ASI_API void              lila_asi_tok_free(LilaAsiTokenizer *tok);
+ASI_API uint32_t          lila_asi_tok_vocab_size(const LilaAsiTokenizer *tok);
+ASI_API int32_t           lila_asi_tok_eos_id(const LilaAsiTokenizer *tok);
+ASI_API int32_t           lila_asi_tok_find_id(const LilaAsiTokenizer *tok, const char *raw_tok, size_t len);
+ASI_API int               lila_asi_tok_piece_raw(const LilaAsiTokenizer *tok, int32_t id, const char **out_ptr, uint32_t *out_len);
+ASI_API int               lila_asi_tok_piece_bytes(const LilaAsiTokenizer *tok, int32_t id, const char **out_ptr, uint32_t *out_len);
+ASI_API int32_t           lila_asi_tok_encode(const LilaAsiTokenizer *tok,
+                                              const char *text,
+                                              size_t text_len,
+                                              uint32_t flags,
+                                              int32_t *out_ids,
+                                              uint32_t max_ids);
+ASI_API int32_t           lila_asi_tok_decode(const LilaAsiTokenizer *tok,
+                                              const int32_t *ids,
+                                              uint32_t n_ids,
+                                              char *out_buf,
+                                              size_t out_cap);
+
 /*
  * ============================================================================
  * Runtime Environment Switches Reference (all default cleanly when unset)
@@ -150,6 +187,9 @@ ASI_API int lila_asi_requant_q3_splitlut(const float *src_f32,
  *                                      spec ON, 50% sparse ffn_down), balanced (2bit1024 K=1024),
  *                                      exact (Sieve OFF, spec OFF, dense ffn_down).
  *   LILA_ASI_LMHEAD_MODE=off|1bit512|1bit1024|2bit1024  Override Sieve sketch mode (off = full vocab).
+ *                                      Wave 2B: 1bit/2bit work for any hidden size H in [256, 8192]
+ *                                      with H % 64 == 0 (e.g. 1024, 2048, 2560, 3072, 4096); H=1024
+ *                                      keeps the identical v2.6 fast path.
  *   LILA_ASI_LMHEAD_K=<int>            Top-K candidates refined by Stage 2 (default 2048/1024).
  *   LILA_ASI_LMHEAD_PREFILL=0|1        Apply Sieve on prefill logits (default 0: exact).
  *   LILA_ASI_LMHEAD_STATS=0|1          Print Sieve build/timing diagnostics to stderr (default 0).
@@ -157,10 +197,11 @@ ASI_API int lila_asi_requant_q3_splitlut(const float *src_f32,
  *                                      bypass/fast-forward for debugging or latency ablation (default 0).
  *
  * Torrent & Decode/Prefill Kernels (E07):
- *   LILA_ASI_CHUNKWY=0|1               Enable ChunkWY-32 parallel DeltaNet prefill (default 0).
- *                                      Math is exact under FP32_REF=1, but empirical Broadwell 2T
- *                                      prefill showed v2.3 AVX2 sequential DeltaNet beats ChunkWY-32
- *                                      by 23%-55% due to scratch alloc & multi-GEMM overhead; opt-in.
+ *   LILA_ASI_CHUNKWY=auto|0|1          ChunkWY-16 L1-fused parallel DeltaNet prefill scan (default
+ *                                      auto: ON for DeltaNet prefill B >= 16). Prior art: Yang et al.
+ *                                      NeurIPS 2024 / ICLR 2025 + Bischof & Van Loan 1987; ASI adds
+ *                                      zero-alloc 28.3 KiB L1-resident C=16 CPU tiling. Set 0 for
+ *                                      v2.3 sequential DeltaNet A/B.
  *   LILA_ASI_BLIS_PREFILL=0|1          Enable L1-blocked BLIS 6x16 prefill GEMM (default 1).
  *   LILA_ASI_BLIS_MIN_TOKENS=<int>     Min batch tokens B to engage BLIS 6x16 (default 96).
  *   LILA_ASI_FFN_SPARSE_KEEP=<0..1>    Active channel keep fraction for col-major Q4 ffn_down
@@ -176,14 +217,23 @@ ASI_API int lila_asi_requant_q3_splitlut(const float *src_f32,
  *   LILA_ASI_BATCH_CHUNK_MAX=<int>     Max tokens per prefill batch chunk (default 512).
  *
  * E08 Scale, Streaming & Multi-Arch Switches:
- *   LILA_ASI_STREAM_EVICT=0|1          Enable per-layer MADV_WILLNEED lookahead prefetch + strict
- *                                      interior MADV_DONTNEED page eviction for bounded-RAM streaming
- *                                      of large cartridges (default 0: keep resident pages cached).
- *   LILA_ASI_ROPE_SCALE_MODE=standard|linear|ntk|yarn|llama3
+ *   LILA_ASI_STREAM_EVICT=auto|0|1     Per-layer MADV_WILLNEED lookahead prefetch + strict interior
+ *                                      MADV_DONTNEED page eviction for bounded-RAM streaming
+ *                                      (default auto: turns ON automatically if weights > 70% of
+ *                                      LILA_ASI_RAM_BUDGET_MB or host available RAM).
+ *   LILA_ASI_RAM_BUDGET_MB=<int>       Optional MiB RAM ceiling for LILA_ASI_STREAM_EVICT=auto
+ *                                      (defaults to host OS free RAM via /proc/meminfo or WinAPI).
+ *   LILA_ASI_ROPE_SCALE_MODE=standard|linear|ntk|yarn|llama3|longrope|dynamic_ntk|dynamic_yarn|dynamic_llama3
  *                                      Unified dense-transformer RoPE context-extension scaling
- *                                      (default standard).
+ *                                      (default standard). dynamic_* stays 1.0x until max_ctx > orig_ctx.
  *   LILA_ASI_ROPE_SCALE_FACTOR=<float> RoPE context extension factor >= 1.0 (default 1.0).
  *   LILA_ASI_ROPE_ORIG_CTX=<int>       Original training context for YaRN/Llama-3.1 ramps.
+ *   LILA_ASI_KV_QUANT=fp16|q8_0|q4_0   Wave 2B "compressed chat memory" for dense models (asi_dense.c).
+ *                                      The KV cache is stored in 32-token pages that are only allocated
+ *                                      when a token actually lands in them (short chats in a huge
+ *                                      max_ctx use tiny RAM). fp16 (default) = bit-identical to v2.6;
+ *                                      q8_0 = ~1.88x smaller KV; q4_0 = ~3.56x smaller KV (needs
+ *                                      head_dim % 32 == 0, else falls back to fp16).
  *
  * Correctness, Security, Vision, Threading & Telemetry:
  *   LILA_ASI_FP32_REF=0|1              Force slow unquantized FP32 reference matmuls for golden parity.

@@ -725,6 +725,7 @@ typedef struct {
 
     const float *in;
     const LilaQ8KBlock *qx;
+    const LilaQ8_32x2Block *qx32;
     const LilaQ8_64Block *qx64;
     const LilaQ3LutBlock *q3_luts;
     int n_tokens;
@@ -749,7 +750,25 @@ static void dense_eval_mat_range(const DenseMatmulCtx *ctx, int m, int start, in
     int cols = ctx->cols;
     size_t rb = ctx->row_bytes[m];
 
-    if (!ctx->fp32_ref && qt == ASI_QUANT_Q4_REPACK && !cm)
+    if (!ctx->fp32_ref && qt == 2u && ctx->qx32)
+    {
+        for (int t = 0; t < n_tok; ++t)
+        {
+            q4_0_matvec_range(ctx->out[m] + (size_t)t * (size_t)rows, ctx->w[m],
+                              ctx->qx32 + (size_t)t * (size_t)ctx->n_blk64,
+                              start, end, cols);
+        }
+    }
+    else if (!ctx->fp32_ref && qt == 102u && ctx->qx32)
+    {
+        for (int t = 0; t < n_tok; ++t)
+        {
+            q4_0x2_matvec_range(ctx->out[m] + (size_t)t * (size_t)rows, ctx->w[m],
+                                ctx->qx32 + (size_t)t * (size_t)ctx->n_blk64,
+                                start, end, ctx->n_blk64);
+        }
+    }
+    else if (!ctx->fp32_ref && qt == ASI_QUANT_Q4_REPACK && !cm)
     {
         if (n_tok <= 1)
             q4_repack_matvec_range(ctx->out[m], ctx->w[m], ctx->qx64, start, end, ctx->n_blk64);
@@ -970,6 +989,7 @@ static int dense_matmul_multi(DenseSession *s,
     ctx.ffn_act = s->ffn_act;
 
     int needs_q8k = 0;
+    int needs_q8_32x2 = 0;
     int needs_q8_64 = 0;
     int needs_q3 = 0;
     int max_rows = 0;
@@ -987,6 +1007,8 @@ static int dense_matmul_multi(DenseSession *s,
         if (ctx.rows[m] > max_rows) max_rows = ctx.rows[m];
         if (!s->fp32_ref && (ts[m]->quant_type == 12u || ts[m]->quant_type == 14u))
             needs_q8k = 1;
+        if (!s->fp32_ref && (ts[m]->quant_type == 2u || ts[m]->quant_type == 102u))
+            needs_q8_32x2 = 1;
         if (!s->fp32_ref && ts[m]->quant_type == ASI_QUANT_Q4_REPACK && !ctx.is_col_major[m])
             needs_q8_64 = 1;
         if (!s->fp32_ref && ts[m]->quant_type == ASI_QUANT_Q3_SPLITLUT)
@@ -1003,13 +1025,28 @@ static int dense_matmul_multi(DenseSession *s,
         dense_quantize_batch_q8k(s->pool, tmp_qx, in, n_tokens, cols);
         ctx.qx = tmp_qx;
     }
+    LilaQ8_32x2Block stack_qx32[64];
+    LilaQ8_32x2Block *tmp_qx32 = NULL;
+    if (needs_q8_32x2)
+    {
+        size_t need32 = (size_t)n_tokens * (size_t)ctx.n_blk64;
+        tmp_qx32 = (need32 <= 64u) ? stack_qx32 : lila_q8_32x2_alloc(need32);
+        if (!tmp_qx32)
+        {
+            if (tmp_qx && tmp_qx != stack_qx) dense_aligned_free(tmp_qx);
+            return -1;
+        }
+        for (int t = 0; t < n_tokens; ++t)
+            quantize_vec_q8_32x2(tmp_qx32 + (size_t)t * (size_t)ctx.n_blk64, in + (size_t)t * (size_t)cols, cols);
+        ctx.qx32 = tmp_qx32;
+    }
     LilaQ8_64Block stack_qx64[128];
     LilaQ8_64Block *tmp_qx64 = NULL;
     if (needs_q8_64)
     {
         size_t need = (size_t)n_tokens * (size_t)ctx.n_blk64;
         tmp_qx64 = (need <= 128u) ? stack_qx64 : (LilaQ8_64Block *)dense_aligned_alloc(32u, need * sizeof(LilaQ8_64Block));
-        if (!tmp_qx64) { if (tmp_qx && tmp_qx != stack_qx) dense_aligned_free(tmp_qx); return -1; }
+        if (!tmp_qx64) { if (tmp_qx && tmp_qx != stack_qx) dense_aligned_free(tmp_qx); if (tmp_qx32 && tmp_qx32 != stack_qx32) lila_q8_32x2_free(tmp_qx32); return -1; }
         for (int tok = 0; tok < n_tokens; ++tok)
             quantize_vec_q8_64_strided(tmp_qx64 + tok, n_tokens, in + (size_t)tok * (size_t)cols, cols);
         ctx.qx64 = tmp_qx64;
@@ -1023,6 +1060,7 @@ static int dense_matmul_multi(DenseSession *s,
         if (!tmp_q3)
         {
             if (tmp_qx && tmp_qx != stack_qx) dense_aligned_free(tmp_qx);
+            if (tmp_qx32 && tmp_qx32 != stack_qx32) lila_q8_32x2_free(tmp_qx32);
             if (tmp_qx64 && tmp_qx64 != stack_qx64) dense_aligned_free(tmp_qx64);
             return -1;
         }

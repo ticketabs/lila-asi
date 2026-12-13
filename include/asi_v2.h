@@ -76,6 +76,7 @@ typedef enum {
     /* ASI-native E07/v2.6 quant types (IDs >= 100 stay clear of GGML types 0..39) */
     ASI_QUANT_Q4_REPACK   = 100, /* 4-bit AVX2-repacked group-64 (4.25 bpw: 2B fp16 + 32B nibbles) */
     ASI_QUANT_Q3_SPLITLUT = 101, /* 3-bit split-plane vpshufb LUT 64-row tile (3.125 bpw, opt-in) */
+    ASI_QUANT_Q4_0X2      = 102, /* Lossless SIMD Q4_0-g32 pair (4.50 bpw: 2x fp16 + 32B nibbles) */
 } AsiV2QuantType;
 
 #define ASI_TENSOR_LAYOUT_ROW_MAJOR   (1u << 0)

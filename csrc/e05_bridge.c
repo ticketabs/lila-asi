@@ -2,6 +2,11 @@
 #define _GNU_SOURCE
 #endif
 
+/*
+ * Rail (Exp E05): Runtime bridge connecting <tool_call> DFA + sparse lm_head
+ * fast-forward into Sieve / lila_asi_eval_batch.
+ */
+
 #include "asi_grammar_sparse.h"
 #include "asi_platform.h"
 #include "asi_v2.h"

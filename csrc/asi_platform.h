@@ -220,10 +220,111 @@ static inline void asi_call_once(AsiOnce *once, void (*fn)(void))
 #endif
 
 /*
- * E08-E bounded-RAM streaming helpers (Linux madvise; safe no-ops on other platforms).
+ * E08-E bounded-RAM streaming helpers (Linux madvise; safe no-ops on other platforms)
+ * + cross-platform available-RAM auto-detection for LILA_ASI_STREAM_EVICT=auto.
  * Prefetch rounds outward to 4096 B page boundaries; eviction uses strictly interior
  * pages so neighboring tensors/headers sharing boundary pages are never dropped.
  */
+static inline int asi_ascii_ieq_(const char *a, const char *b)
+{
+    if (!a || !b) return 0;
+    while (*a && *b)
+    {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb) return 0;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static inline uint64_t asi_available_ram_bytes(void)
+{
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms))
+        return (uint64_t)ms.ullAvailPhys;
+    return 0ULL;
+#elif defined(__linux__)
+    FILE *fp = fopen("/proc/meminfo", "r");
+    if (fp)
+    {
+        char line[256];
+        uint64_t avail_kb = 0ULL;
+        uint64_t free_kb = 0ULL;
+        int got_avail = 0;
+        int got_free = 0;
+        while (fgets(line, sizeof(line), fp))
+        {
+            if (strncmp(line, "MemAvailable:", 13) == 0)
+            {
+                avail_kb = (uint64_t)strtoull(line + 13, NULL, 10);
+                got_avail = 1;
+                break;
+            }
+            if (!got_free && strncmp(line, "MemFree:", 8) == 0)
+            {
+                free_kb = (uint64_t)strtoull(line + 8, NULL, 10);
+                got_free = 1;
+            }
+        }
+        fclose(fp);
+        if (got_avail && avail_kb > 0ULL) return avail_kb * 1024ULL;
+        if (got_free && free_kb > 0ULL) return free_kb * 1024ULL;
+    }
+#if defined(_SC_AVPHYS_PAGES) && defined(_SC_PAGESIZE)
+    long pages = sysconf(_SC_AVPHYS_PAGES);
+    long psize = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && psize > 0)
+        return (uint64_t)pages * (uint64_t)psize;
+#endif
+    return 0ULL;
+#else
+#if defined(_SC_AVPHYS_PAGES) && defined(_SC_PAGESIZE)
+    long pages = sysconf(_SC_AVPHYS_PAGES);
+    long psize = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && psize > 0)
+        return (uint64_t)pages * (uint64_t)psize;
+#endif
+    return 0ULL;
+#endif
+}
+
+/* LILA_ASI_STREAM_EVICT=auto (default) | 0 | 1; auto-enables streaming eviction
+ * when file-backed weights exceed 70% of LILA_ASI_RAM_BUDGET_MB or free system RAM. */
+static inline int asi_resolve_stream_evict(int owns_mmap, size_t weights_bytes)
+{
+    if (!owns_mmap || weights_bytes <= 4096u) return 0;
+
+    const char *ev = getenv("LILA_ASI_STREAM_EVICT");
+    if (ev && ev[0] != '\0' && !asi_ascii_ieq_(ev, "auto"))
+    {
+        if (strcmp(ev, "0") == 0 || asi_ascii_ieq_(ev, "off") || asi_ascii_ieq_(ev, "false"))
+            return 0;
+        if (strcmp(ev, "1") == 0 || asi_ascii_ieq_(ev, "on") || asi_ascii_ieq_(ev, "true"))
+            return 1;
+        return (atoi(ev) != 0) ? 1 : 0;
+    }
+
+    uint64_t budget_bytes = 0ULL;
+    const char *mb_env = getenv("LILA_ASI_RAM_BUDGET_MB");
+    if (mb_env && mb_env[0] != '\0')
+    {
+        long long mb = strtoll(mb_env, NULL, 10);
+        if (mb > 0 && mb <= 16777216LL)
+            budget_bytes = (uint64_t)mb * 1024ULL * 1024ULL;
+    }
+    if (budget_bytes == 0ULL)
+        budget_bytes = asi_available_ram_bytes();
+    if (budget_bytes == 0ULL)
+        return 0;
+
+    uint64_t threshold = (budget_bytes / 10ULL) * 7ULL + ((budget_bytes % 10ULL) * 7ULL) / 10ULL;
+    return ((uint64_t)weights_bytes > threshold) ? 1 : 0;
+}
+
 static inline void asi_stream_prefetch_pages(const void *ptr, size_t len)
 {
 #if defined(__linux__) && defined(MADV_WILLNEED)
