@@ -11,6 +11,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+static inline uint64_t dense_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
 
 #define ASI_DENSE_SESSION_MAGIC 0x44454E53u /* "DENS" */
 #define ASI_DENSE_DEFAULT_BATCH_CHUNK 512u
@@ -90,6 +98,8 @@ typedef struct {
     float *fgb;
     float *fub;
     LilaQ8KBlock *qx_h;
+    LilaQ8_32x2Block *qx32;
+    size_t qx32_cap;
 } DenseScratch;
 
 typedef struct {
@@ -138,6 +148,18 @@ typedef struct {
     void **owned_allocs;
     size_t n_owned_allocs;
     size_t cap_owned_allocs;
+
+    int prof_inited;
+    int prof_enabled;
+    uint64_t prof_tokens;
+    uint64_t prof_total_ns;
+    uint64_t prof_qkv_ns;
+    uint64_t prof_gqa_ns;
+    uint64_t prof_attn_out_ns;
+    uint64_t prof_ffn_gu_ns;
+    uint64_t prof_ffn_down_ns;
+    uint64_t prof_lm_head_ns;
+    uint64_t prof_heap_qx32_allocs;
 } DenseSession;
 
 static void dense_set_err(char *buf, size_t cap, const char *msg)
@@ -1030,7 +1052,15 @@ static int dense_matmul_multi(DenseSession *s,
     if (needs_q8_32x2)
     {
         size_t need32 = (size_t)n_tokens * (size_t)ctx.n_blk64;
-        tmp_qx32 = (need32 <= 64u) ? stack_qx32 : lila_q8_32x2_alloc(need32);
+        if (need32 <= s->scratch.qx32_cap && s->scratch.qx32) {
+            tmp_qx32 = s->scratch.qx32;
+        } else if (need32 <= 64u) {
+            tmp_qx32 = stack_qx32;
+        } else {
+            tmp_qx32 = lila_q8_32x2_alloc(need32);
+            if (tmp_qx32 && s->prof_enabled)
+                s->prof_heap_qx32_allocs++;
+        }
         if (!tmp_qx32)
         {
             if (tmp_qx && tmp_qx != stack_qx) dense_aligned_free(tmp_qx);
@@ -1046,7 +1076,7 @@ static int dense_matmul_multi(DenseSession *s,
     {
         size_t need = (size_t)n_tokens * (size_t)ctx.n_blk64;
         tmp_qx64 = (need <= 128u) ? stack_qx64 : (LilaQ8_64Block *)dense_aligned_alloc(32u, need * sizeof(LilaQ8_64Block));
-        if (!tmp_qx64) { if (tmp_qx && tmp_qx != stack_qx) dense_aligned_free(tmp_qx); if (tmp_qx32 && tmp_qx32 != stack_qx32) lila_q8_32x2_free(tmp_qx32); return -1; }
+        if (!tmp_qx64) { if (tmp_qx && tmp_qx != stack_qx) dense_aligned_free(tmp_qx); if (tmp_qx32 && tmp_qx32 != stack_qx32 && tmp_qx32 != s->scratch.qx32) lila_q8_32x2_free(tmp_qx32); return -1; }
         for (int tok = 0; tok < n_tokens; ++tok)
             quantize_vec_q8_64_strided(tmp_qx64 + tok, n_tokens, in + (size_t)tok * (size_t)cols, cols);
         ctx.qx64 = tmp_qx64;
@@ -1060,7 +1090,7 @@ static int dense_matmul_multi(DenseSession *s,
         if (!tmp_q3)
         {
             if (tmp_qx && tmp_qx != stack_qx) dense_aligned_free(tmp_qx);
-            if (tmp_qx32 && tmp_qx32 != stack_qx32) lila_q8_32x2_free(tmp_qx32);
+            if (tmp_qx32 && tmp_qx32 != stack_qx32 && tmp_qx32 != s->scratch.qx32) lila_q8_32x2_free(tmp_qx32);
             if (tmp_qx64 && tmp_qx64 != stack_qx64) dense_aligned_free(tmp_qx64);
             return -1;
         }
@@ -1075,6 +1105,7 @@ static int dense_matmul_multi(DenseSession *s,
         dense_matmul_worker(0, 1, &ctx);
 
     if (tmp_qx && tmp_qx != stack_qx) dense_aligned_free(tmp_qx);
+    if (tmp_qx32 && tmp_qx32 != stack_qx32 && tmp_qx32 != s->scratch.qx32) lila_q8_32x2_free(tmp_qx32);
     if (tmp_qx64 && tmp_qx64 != stack_qx64) dense_aligned_free(tmp_qx64);
     if (tmp_q3 && tmp_q3 != stack_q3) dense_aligned_free(tmp_q3);
     return 0;
@@ -1414,6 +1445,30 @@ static void dense_free_session(AsiArchSession *session)
 {
     DenseSession *s = (DenseSession *)session;
     if (!s) return;
+    if (s->prof_enabled && s->prof_tokens > 0)
+    {
+        uint64_t sum_buckets = s->prof_qkv_ns + s->prof_gqa_ns + s->prof_attn_out_ns +
+                               s->prof_ffn_gu_ns + s->prof_ffn_down_ns + s->prof_lm_head_ns;
+        uint64_t other_ns = (s->prof_total_ns > sum_buckets) ? (s->prof_total_ns - sum_buckets) : 0ULL;
+        double tot_ms = (double)s->prof_total_ns / 1e6;
+        double inv = (tot_ms > 0.0) ? (100.0 / tot_ms) : 0.0;
+        double qkv_ms = (double)s->prof_qkv_ns / 1e6;
+        double gqa_ms = (double)s->prof_gqa_ns / 1e6;
+        double ao_ms  = (double)s->prof_attn_out_ns / 1e6;
+        double fgu_ms = (double)s->prof_ffn_gu_ns / 1e6;
+        double fd_ms  = (double)s->prof_ffn_down_ns / 1e6;
+        double lm_ms  = (double)s->prof_lm_head_ns / 1e6;
+        double oth_ms = (double)other_ns / 1e6;
+        fprintf(stderr,
+                "[DENSE_PROFILE] tokens=%llu total_ms=%.2f (%.2f ms/tok) "
+                "qkv=%.2fms(%.1f%%) gqa=%.2fms(%.1f%%) attn_out=%.2fms(%.1f%%) "
+                "ffn_gu=%.2fms(%.1f%%) ffn_down=%.2fms(%.1f%%) lm_head=%.2fms(%.1f%%) "
+                "other=%.2fms(%.1f%%) heap_qx32_allocs=%llu\n",
+                (unsigned long long)s->prof_tokens, tot_ms, tot_ms / (double)s->prof_tokens,
+                qkv_ms, qkv_ms * inv, gqa_ms, gqa_ms * inv, ao_ms, ao_ms * inv,
+                fgu_ms, fgu_ms * inv, fd_ms, fd_ms * inv, lm_ms, lm_ms * inv,
+                oth_ms, oth_ms * inv, (unsigned long long)s->prof_heap_qx32_allocs);
+    }
     asi_pool_destroy(s->pool);
     free(s->prefix_k);
     free(s->prefix_v);
@@ -1454,6 +1509,7 @@ static void dense_free_session(AsiArchSession *session)
     free(s->scratch.fgb);
     free(s->scratch.fub);
     dense_aligned_free(s->scratch.qx_h);
+    lila_q8_32x2_free(s->scratch.qx32);
     free(s);
 }
 
@@ -1626,6 +1682,14 @@ static int dense_init_session(const AsiV2Cartridge *cart,
     s->scratch.proj_out = (float *)calloc(H, sizeof(float));
     s->scratch.ffn_gate = (float *)calloc(I, sizeof(float));
     s->scratch.ffn_up   = (float *)calloc(I, sizeof(float));
+    {
+        uint32_t max_in = H;
+        if (I > max_in) max_in = I;
+        if (s->q_dim > max_in) max_in = s->q_dim;
+        size_t n_blk64 = ((size_t)max_in + 63u) / 64u;
+        s->scratch.qx32 = lila_q8_32x2_alloc(n_blk64);
+        s->scratch.qx32_cap = s->scratch.qx32 ? n_blk64 : 0u;
+    }
     if (!s->scratch.x || !s->scratch.x_norm || !s->scratch.q || !s->scratch.k ||
         !s->scratch.v || !s->scratch.attn_out || !s->scratch.proj_out ||
         !s->scratch.ffn_gate || !s->scratch.ffn_up)
@@ -1848,6 +1912,14 @@ static int dense_forward_token(AsiArchSession *session, int32_t token_id, uint32
     uint32_t I = c->intermediate_size;
     float attn_scale = (s->rope_attn_mscale * s->rope_attn_mscale) / sqrtf((float)s->head_dim);
     DenseScratch *sc = &s->scratch;
+    if (!s->prof_inited)
+    {
+        const char *pe = getenv("ASI_DENSE_PROFILE");
+        s->prof_enabled = (pe && pe[0] == '1') ? 1 : 0;
+        s->prof_inited = 1;
+    }
+    int prof = s->prof_enabled;
+    uint64_t t_tok0 = prof ? dense_now_ns() : 0ULL;
 
     asi_pool_begin(s->pool);
     if (dense_lookup_embed(s, token_id, sc->x) != 0)
@@ -1868,6 +1940,7 @@ static int dense_forward_token(AsiArchSession *session, int32_t token_id, uint32
 
         dense_rmsnorm(sc->x_norm, sc->x, lw->attn_norm_f32, H, s->rms_norm_eps);
 
+        uint64_t t0 = prof ? dense_now_ns() : 0ULL;
         if (lw->attn_qkv)
         {
             if (dense_matmul_multi(s, &lw->attn_qkv, &lw->attn_qkv_bias, &sc->qkv, 1,
@@ -1889,6 +1962,8 @@ static int dense_forward_token(AsiArchSession *session, int32_t token_id, uint32
                 return -1;
             }
         }
+        uint64_t t1 = prof ? dense_now_ns() : 0ULL;
+        if (prof) s->prof_qkv_ns += (t1 - t0);
 
         for (uint32_t h = 0; h < s->n_kv_heads; ++h)
         {
@@ -1926,6 +2001,8 @@ static int dense_forward_token(AsiArchSession *session, int32_t token_id, uint32
             asi_pool_run(s->pool, dense_gqa_attn_worker, &actx);
         else
             dense_gqa_attn_worker(0, 1, &actx);
+        uint64_t t2 = prof ? dense_now_ns() : 0ULL;
+        if (prof) s->prof_gqa_ns += (t2 - t1);
 
         if (dense_matmul_multi(s, &lw->attn_output, &lw->attn_output_bias, &sc->proj_out, 1,
                                  NULL, sc->attn_out, 1, (int)s->q_dim, 0) != 0)
@@ -1933,11 +2010,14 @@ static int dense_forward_token(AsiArchSession *session, int32_t token_id, uint32
             asi_pool_end(s->pool);
             return -1;
         }
+        uint64_t t3 = prof ? dense_now_ns() : 0ULL;
+        if (prof) s->prof_attn_out_ns += (t3 - t2);
         if (lw->attn_post_norm_f32)
             dense_rmsnorm(sc->proj_out, sc->proj_out, lw->attn_post_norm_f32, H, s->rms_norm_eps);
         dense_add_vec(sc->x, sc->proj_out, H);
 
         dense_rmsnorm(sc->x_norm, sc->x, lw->ffn_norm_f32, H, s->rms_norm_eps);
+        uint64_t t4 = prof ? dense_now_ns() : 0ULL;
         const AsiV2TensorEntry *ffn_ts[2] = {lw->ffn_gate, lw->ffn_up};
         const float *ffn_bs[2] = {lw->ffn_gate_bias, lw->ffn_up_bias};
         float *ffn_outs[2] = {sc->ffn_gate, sc->ffn_up};
@@ -1946,12 +2026,16 @@ static int dense_forward_token(AsiArchSession *session, int32_t token_id, uint32
             asi_pool_end(s->pool);
             return -1;
         }
+        uint64_t t5 = prof ? dense_now_ns() : 0ULL;
+        if (prof) s->prof_ffn_gu_ns += (t5 - t4);
         if (dense_matmul_multi(s, &lw->ffn_down, &lw->ffn_down_bias, &sc->proj_out, 1,
                                  NULL, sc->ffn_gate, 1, (int)I, 0) != 0)
         {
             asi_pool_end(s->pool);
             return -1;
         }
+        uint64_t t6 = prof ? dense_now_ns() : 0ULL;
+        if (prof) s->prof_ffn_down_ns += (t6 - t5);
         if (lw->ffn_post_norm_f32)
             dense_rmsnorm(sc->proj_out, sc->proj_out, lw->ffn_post_norm_f32, H, s->rms_norm_eps);
         dense_add_vec(sc->x, sc->proj_out, H);
@@ -1960,7 +2044,15 @@ static int dense_forward_token(AsiArchSession *session, int32_t token_id, uint32
     }
 
     dense_rmsnorm(sc->x_norm, sc->x, s->output_norm_f32, H, s->rms_norm_eps);
+    uint64_t t_lm0 = prof ? dense_now_ns() : 0ULL;
     int rc = dense_eval_lm_head(s, sc->x_norm, out_logits);
+    if (prof)
+    {
+        uint64_t t_end = dense_now_ns();
+        s->prof_lm_head_ns += (t_end - t_lm0);
+        s->prof_total_ns += (t_end - t_tok0);
+        s->prof_tokens++;
+    }
     asi_pool_end(s->pool);
     if (rc == 0) s->context_len = pos + 1u;
     return rc;

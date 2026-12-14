@@ -25,6 +25,70 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#ifndef _WIN32
+#include <sys/resource.h>
+#include <sys/stat.h>
+#endif
+
+static double current_rss_mib(void)
+{
+#ifndef _WIN32
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0)
+        return (double)ru.ru_maxrss / 1024.0;
+#endif
+    return 0.0;
+}
+
+static const char *arch_id_name(uint32_t arch_id);
+
+static void emit_asi_metrics_jsonl(const char *model_path, uint32_t arch_id, const char *mode,
+                                   uint32_t n_prompt, uint32_t n_gen,
+                                   double load_ms, double prefill_ms, double decode_ms,
+                                   const char *pin_mode, double pinned_mb)
+{
+    char path_buf[1024];
+    const char *env_path = getenv("ASI_TELEMETRY_FILE");
+    if (env_path && env_path[0])
+    {
+        snprintf(path_buf, sizeof(path_buf), "%s", env_path);
+    }
+    else
+    {
+        const char *home = getenv("HOME");
+        if (!home || !home[0]) return;
+#ifndef _WIN32
+        char d1[1024], d2[1024], d3[1024];
+        snprintf(d1, sizeof(d1), "%s/.local", home);
+        snprintf(d2, sizeof(d2), "%s/.local/share", home);
+        snprintf(d3, sizeof(d3), "%s/.local/share/lila", home);
+        mkdir(d1, 0755);
+        mkdir(d2, 0755);
+        mkdir(d3, 0755);
+#endif
+        snprintf(path_buf, sizeof(path_buf), "%s/.local/share/lila/asi_metrics.jsonl", home);
+    }
+
+    FILE *f = fopen(path_buf, "a");
+    if (!f) return;
+    const char *base = strrchr(model_path, '/');
+    base = base ? (base + 1) : model_path;
+    double pf_tps = (prefill_ms > 0.0) ? ((double)n_prompt * 1000.0 / prefill_ms) : 0.0;
+    double dec_tps = (decode_ms > 0.0) ? ((double)n_gen * 1000.0 / decode_ms) : 0.0;
+    double rss = current_rss_mib();
+    double ts = (double)time(NULL);
+    fprintf(f,
+            "{\"version\":\"2.7\",\"timestamp\":%.3f,\"model\":\"%s\",\"arch\":\"%s\","
+            "\"mode\":\"%s\",\"prompt_tokens\":%u,\"gen_tokens\":%u,"
+            "\"load_ms\":%.2f,\"prefill_ms\":%.2f,\"prefill_tps\":%.2f,"
+            "\"decode_ms\":%.2f,\"decode_tps\":%.2f,\"rss_mib\":%.2f,"
+            "\"pin_mode\":\"%s\",\"pinned_mb\":%.2f}\n",
+            ts, base, arch_id_name(arch_id), mode ? mode : "fast",
+            n_prompt, n_gen, load_ms, prefill_ms, pf_tps,
+            decode_ms, dec_tps, rss, pin_mode ? pin_mode : "mmap", pinned_mb);
+    fclose(f);
+}
 
 static double now_ms(void)
 {
@@ -391,7 +455,7 @@ static int parse_hex_pubkey(const char *hex, uint8_t out_pk[32])
 
 static void print_usage(const char *prog)
 {
-    printf("Lila ASI v2.6 Standalone C11 CLI (Sieve + E05 Grammar-Sparse + Anchor + Vision + Torrent)\n\n");
+    printf("Lila ASI v2.7 Standalone C11 CLI (Quartz + Wafer-Stream + Q4_0x2 + Sieve + E05 + Anchor + Vision)\n\n");
     printf("Usage:\n");
     printf("  %s <model.asi> --info\n", prog);
     printf("  %s <model.asi> --verify [--pubkey <64-hex>]\n", prog);
@@ -651,7 +715,7 @@ int main(int argc, char **argv)
         }
         double t_dec_ms = now_ms() - t_dec0;
 
-        printf("=== ASI v2.6 Native Benchmark (Sieve + Anchor + Torrent) ===\n");
+        printf("=== ASI v2.7 Native Benchmark (Quartz + Q4_0x2 + Sieve + Anchor + Torrent) ===\n");
         printf("Cartridge       : %s\n", asi_path);
         printf("Preset Mode     : %s (threads=%u, ctx=%u)\n", mode, n_threads, max_ctx);
         printf("Open + Sieve    : %.1f ms (mmap=%.1f ms, session=%.1f ms)\n",
@@ -662,6 +726,9 @@ int main(int argc, char **argv)
                n_dec, t_dec_ms, t_dec_ms / n_dec, (double)n_dec * 1000.0 / t_dec_ms);
         printf("E06 Confidence  : mean_margin=%.2f, mean_entropy=%.3f nats, cp_slot=%u\n",
                margin_sum / n_dec, entropy_sum / n_dec, cp_id);
+
+        emit_asi_metrics_jsonl(asi_path, cfg.arch_id, mode, 32u, n_dec,
+                               t_open_ms + t_sess_ms, t_pf_ms, t_dec_ms, "mmap", 0.0);
 
         free(logits);
         lila_asi_session_free(session);
@@ -777,10 +844,12 @@ int main(int argc, char **argv)
         }
     }
     double t_dec_ms = now_ms() - t_dec0;
-    printf("\n\n[ASI v2.6 | mode=%s | prefill=%u tok in %.1f ms (%.1f tok/s) | decode=%u tok in %.1f ms (%.2f tok/s)]\n",
+    printf("\n\n[ASI v2.7 | mode=%s | prefill=%u tok in %.1f ms (%.1f tok/s) | decode=%u tok in %.1f ms (%.2f tok/s)]\n",
            mode,
            n_prompt, t_pf_ms, (double)n_prompt * 1000.0 / (t_pf_ms > 0.0 ? t_pf_ms : 1.0),
            n_gen, t_dec_ms, (double)n_gen * 1000.0 / (t_dec_ms > 0.0 ? t_dec_ms : 1.0));
+    emit_asi_metrics_jsonl(asi_path, cfg.arch_id, mode, n_prompt, n_gen,
+                           t_open_ms + t_sess_ms, t_pf_ms, t_dec_ms, "mmap", 0.0);
 
     if (has_tok) free_simple_tokenizer(&tok);
     free(logits);
