@@ -50,14 +50,18 @@ _SEC_TOKENIZER = 0x04
 _SEC_CHAT_TEMPLATE = 0x09
 _DEFAULT_PREFIX_CACHE_MAX_FILES = 8
 
-ASI_ENGINE_VERSION = "ASI v2.6"
+ASI_ENGINE_VERSION = "ASI v2.7"
 # Feature-scoped working names (per naming policy):
 # - Sieve: two-stage full-vocabulary lm_head screening (E03)
+# - Rail: C11 <tool_call> DFA + sparse lm_head + forced fast-forward (E05)
 # - Anchor: CoW state tree, crash-proof WAL, live confidence & provenance (E06)
 # - Torrent: Q4_REPACK, BLIS prefill, ChunkWY-32, sparse ffn_down, B<=2 spec (E07)
+# - Quartz: Live OS/cgroup adaptive pinning + Wafer-Stream O_DIRECT + Q4_0x2 (v2.7)
 ASI_SIEVE_WORKING_NAME = "Sieve"
+ASI_RAIL_WORKING_NAME = "Rail"
 ASI_ANCHOR_WORKING_NAME = "Anchor"
 ASI_TORRENT_WORKING_NAME = "Torrent"
+ASI_QUARTZ_WORKING_NAME = "Quartz"
 ASI_ACTIVE_CODENAME: Optional[str] = None
 
 # Plain-English engine presets for non-technical users (LILA_ASI_MODE=fast|balanced|exact).
@@ -220,9 +224,10 @@ ASI_VERSION_CATALOG: Dict[str, Dict[str, Optional[object]]] = {
     },
     "Exp E05 (grammar_sparse_head)": {
         "codename": None,
+        "feature_working_name": ASI_RAIL_WORKING_NAME,
         "status": "active_promoted_source",
         "location": "engine/asi/liblila_asi.so (asi_grammar_sparse.c + e05_bridge.c)",
-        "summary": "Model-triggered C11 DFA <tool_call> format guardrails + Grammar-Aware Sparse lm_head + forced-token fast-forward (v2: 512 tools, optional args, RFC-8259 UTF-8 strings).",
+        "summary": "Rail (E05): Model-triggered C11 DFA <tool_call> format guardrails + Grammar-Aware Sparse lm_head + forced-token fast-forward (v2: 512 tools, optional args, RFC-8259 UTF-8 strings).",
     },
     "Exp E06 (Anchor)": {
         "codename": None,
@@ -240,9 +245,16 @@ ASI_VERSION_CATALOG: Dict[str, Dict[str, Optional[object]]] = {
     "ASI v2.6 (Torrent)": {
         "codename": None,
         "feature_working_name": ASI_TORRENT_WORKING_NAME,
-        "status": "active_promoted_source",
+        "status": "superseded_by_v2_7",
         "location": "engine/asi/liblila_asi.so (q4k.h, asi_arch.c, asi_v2.c, asi_requant.py)",
         "summary": "Torrent (E07): Q4_REPACK (4.25 bpw) + sparse col-major ffn_down + BLIS 6x16 (>=96 tok) + opt-in ChunkWY-32 + B<=2 spec cap + MADV_HUGEPAGE + slice-by-8 CRC-64.",
+    },
+    "ASI v2.7 (Quartz + Wafer-Stream + Q4_0x2)": {
+        "codename": None,
+        "feature_working_name": ASI_QUARTZ_WORKING_NAME,
+        "status": "active_promoted_source",
+        "location": "engine/asi/liblila_asi.so (q4k.h, asi_dense.c, asi_planner.c, asi_graph_vm.c, asi_convert.cpp)",
+        "summary": "Quartz adaptive pinning + Wafer-Stream O_DIRECT + universal dot4/dot8 Q4_0x2 + Two-Path RAM-aware asi-convert + Live Harness Monitor telemetry.",
     },
 }
 
@@ -563,6 +575,188 @@ class AsiBpeTokenizer:
             yield tail
 
 
+class _NativeVocabView:
+    """Zero-dict-overhead view querying C11 lila_asi_tok_find_id directly."""
+
+    def __init__(self, tok: "NativeAsiBpeTokenizer"):
+        self._tok = tok
+
+    def __len__(self) -> int:
+        return self._tok._vocab_size
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and self._tok._find_id(key) >= 0
+
+    def __getitem__(self, key: str) -> int:
+        if not isinstance(key, str):
+            raise KeyError(key)
+        tid = self._tok._find_id(key)
+        if tid < 0:
+            raise KeyError(key)
+        return tid
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if not isinstance(key, str):
+            return default
+        tid = self._tok._find_id(key)
+        return tid if tid >= 0 else default
+
+
+class _NativeTokensView:
+    """Lazy indexed view over C11 tokenizer vocabulary pieces."""
+
+    def __init__(self, tok: "NativeAsiBpeTokenizer"):
+        self._tok = tok
+
+    def __len__(self) -> int:
+        return self._tok._vocab_size
+
+    def __getitem__(self, idx: Union[int, slice]) -> Any:
+        if isinstance(idx, slice):
+            return [self[i] for i in range(*idx.indices(self._tok._vocab_size))]
+        n = self._tok._vocab_size
+        if idx < 0:
+            idx += n
+        if idx < 0 or idx >= n:
+            raise IndexError(idx)
+        return self._tok._piece_raw(idx)
+
+
+class NativeAsiBpeTokenizer:
+    """Native C11 O(N) Hash-BPE tokenizer backed by LilaAsiTokenizer inside liblila_asi.so."""
+
+    TOKENIZER_VERSION: int = 2
+
+    def __init__(self, lib: ctypes.CDLL, model_ptr: ctypes.c_void_p):
+        self._lib = lib
+        self._c_tok = lib.lila_asi_tok_create(model_ptr)
+        if not self._c_tok:
+            raise RuntimeError("lila_asi_tok_create failed for SEC_TOKENIZER")
+        self._vocab_size: int = int(lib.lila_asi_tok_vocab_size(self._c_tok))
+        self.eos_token_id: int = int(lib.lila_asi_tok_eos_id(self._c_tok))
+        self.vocab = _NativeVocabView(self)
+        self.tokens = _NativeTokensView(self)
+        self._assistant_special_tokens = tuple(
+            s
+            for s in ("<think>", "</think>", "<tool_call>", "</tool_call>")
+            if self._find_id(s) >= 0
+        )
+
+    def _find_id(self, text: str) -> int:
+        if not self._c_tok:
+            return -1
+        b = text.encode("utf-8")
+        return int(self._lib.lila_asi_tok_find_id(self._c_tok, b, len(b)))
+
+    def _piece_raw(self, tid: int) -> str:
+        ptr = ctypes.c_char_p()
+        plen = ctypes.c_uint32()
+        if self._lib.lila_asi_tok_piece_raw(self._c_tok, int(tid), ctypes.byref(ptr), ctypes.byref(plen)) != 0:
+            return ""
+        raw_addr = ctypes.cast(ptr, ctypes.c_void_p).value
+        if not raw_addr or plen.value == 0:
+            return ""
+        return ctypes.string_at(raw_addr, plen.value).decode("utf-8", errors="replace")
+
+    def _c_encode(self, text: str, flags: int) -> List[int]:
+        if not text:
+            return []
+        b = text.encode("utf-8")
+        blen = len(b)
+        cap = blen + 16
+        out = (ctypes.c_int32 * cap)()
+        n = int(self._lib.lila_asi_tok_encode(self._c_tok, b, blen, int(flags), out, cap))
+        if n < 0:
+            raise RuntimeError("lila_asi_tok_encode failed")
+        if n > cap:
+            out = (ctypes.c_int32 * n)()
+            n2 = int(self._lib.lila_asi_tok_encode(self._c_tok, b, blen, int(flags), out, n))
+            if n2 < 0:
+                raise RuntimeError("lila_asi_tok_encode resize failed")
+            n = n2
+        return [out[i] for i in range(n)]
+
+    def encode_untrusted(self, text: str) -> List[int]:
+        return self._c_encode(text, 0)
+
+    def encode(
+        self,
+        text: str,
+        *,
+        allow_special: Union[bool, Sequence[str]] = True,
+    ) -> List[int]:
+        if not text:
+            return []
+        if allow_special is True:
+            return self._c_encode(text, 1)
+        if allow_special is False or not allow_special:
+            return self._c_encode(text, 0)
+        if isinstance(allow_special, (tuple, list)) and tuple(allow_special) == self._assistant_special_tokens and self._assistant_special_tokens:
+            return self._c_encode(text, 2)
+
+        allowed_set = {s for s in allow_special if self._find_id(s) >= 0}
+        if not allowed_set:
+            return self._c_encode(text, 0)
+        active_specials = sorted(allowed_set, key=lambda x: (-len(x), x))
+        pattern = "(" + "|".join(re.escape(s) for s in active_specials) + ")"
+        active_set = set(active_specials)
+        ids: List[int] = []
+        for chunk in re.split(pattern, text):
+            if not chunk:
+                continue
+            if chunk in active_set:
+                tid = self._find_id(chunk)
+                if tid >= 0:
+                    ids.append(tid)
+                    continue
+            ids.extend(self._c_encode(chunk, 0))
+        return ids
+
+    def token_bytes(self, ids: Sequence[int]) -> bytes:
+        n = len(ids)
+        if n == 0 or not self._c_tok:
+            return b""
+        arr = (ctypes.c_int32 * n)(*ids)
+        cap = max(256, n * 16)
+        buf = ctypes.create_string_buffer(cap)
+        out_len = int(self._lib.lila_asi_tok_decode(self._c_tok, arr, n, buf, cap))
+        if out_len < 0:
+            return b""
+        if out_len >= cap:
+            cap2 = out_len + 16
+            buf = ctypes.create_string_buffer(cap2)
+            out_len = int(self._lib.lila_asi_tok_decode(self._c_tok, arr, n, buf, cap2))
+        return bytes(buf[:out_len])
+
+    def decode(self, ids: List[int]) -> str:
+        return self.token_bytes(ids).decode("utf-8", errors="replace")
+
+    def create_incremental_decoder(self, errors: str = "replace") -> "IncrementalBpeUtf8Decoder":
+        return IncrementalBpeUtf8Decoder(self, errors=errors)
+
+    def iter_decode_tokens(self, ids: Sequence[int], errors: str = "replace") -> Iterator[str]:
+        decoder = self.create_incremental_decoder(errors=errors)
+        for tid in ids:
+            piece = decoder.decode_token(tid, final=False)
+            if piece:
+                yield piece
+        tail = decoder.flush()
+        if tail:
+            yield tail
+
+    def close(self) -> None:
+        tok_ptr = getattr(self, "_c_tok", None)
+        if tok_ptr and getattr(self, "_lib", None):
+            try:
+                self._lib.lila_asi_tok_free(tok_ptr)
+            except Exception:
+                pass
+            self._c_tok = None
+
+    def __del__(self):
+        self.close()
+
+
 class IncrementalBpeUtf8Decoder:
     """
     Incremental UTF-8 byte decoder for AsiBpeTokenizer.
@@ -682,15 +876,20 @@ class AsiRuntime:
                 self._model_hdr = _AsiV2Header()
                 self._supports_prefix_file = False
 
+        if getattr(self, "_supports_native_tok", False):
+            self.tokenizer = NativeAsiBpeTokenizer(self._lib, self._model)
+        else:
+            sec_ptr = ctypes.c_void_p()
+            sec_sz = ctypes.c_size_t()
+            if self._lib.lila_asi_get_section(self._model, _SEC_TOKENIZER, ctypes.byref(sec_ptr), ctypes.byref(sec_sz)) != 0:
+                self._lib.lila_asi_close(self._model)
+                raise RuntimeError("SEC_TOKENIZER missing from ASI cartridge")
+
+            tok_json = json.loads(ctypes.string_at(sec_ptr.value, sec_sz.value).decode("utf-8"))
+            self.tokenizer = AsiBpeTokenizer(tok_json)
+
         sec_ptr = ctypes.c_void_p()
         sec_sz = ctypes.c_size_t()
-        if self._lib.lila_asi_get_section(self._model, _SEC_TOKENIZER, ctypes.byref(sec_ptr), ctypes.byref(sec_sz)) != 0:
-            self._lib.lila_asi_close(self._model)
-            raise RuntimeError("SEC_TOKENIZER missing from ASI cartridge")
-
-        tok_json = json.loads(ctypes.string_at(sec_ptr.value, sec_sz.value).decode("utf-8"))
-        self.tokenizer = AsiBpeTokenizer(tok_json)
-
         self.chat_template = ""
         if self._lib.lila_asi_get_section(self._model, _SEC_CHAT_TEMPLATE, ctypes.byref(sec_ptr), ctypes.byref(sec_sz)) == 0:
             self.chat_template = ctypes.string_at(sec_ptr.value, sec_sz.value).decode("utf-8", "replace")
@@ -793,6 +992,47 @@ class AsiRuntime:
         self._supports_prefix_file = bool(
             self._has_model_header and has_save_prefix_file and has_load_prefix_file
         )
+
+        self._supports_native_tok = bool(
+            hasattr(lib, "lila_asi_tok_create")
+            and hasattr(lib, "lila_asi_tok_encode")
+            and hasattr(lib, "lila_asi_tok_decode")
+        )
+        if self._supports_native_tok:
+            lib.lila_asi_tok_create.argtypes = [ctypes.c_void_p]
+            lib.lila_asi_tok_create.restype = ctypes.c_void_p
+            lib.lila_asi_tok_free.argtypes = [ctypes.c_void_p]
+            lib.lila_asi_tok_free.restype = None
+            lib.lila_asi_tok_vocab_size.argtypes = [ctypes.c_void_p]
+            lib.lila_asi_tok_vocab_size.restype = ctypes.c_uint32
+            lib.lila_asi_tok_eos_id.argtypes = [ctypes.c_void_p]
+            lib.lila_asi_tok_eos_id.restype = ctypes.c_int32
+            lib.lila_asi_tok_find_id.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+            lib.lila_asi_tok_find_id.restype = ctypes.c_int32
+            lib.lila_asi_tok_piece_raw.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_char_p),
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            lib.lila_asi_tok_piece_raw.restype = ctypes.c_int
+            lib.lila_asi_tok_encode.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.c_uint32,
+            ]
+            lib.lila_asi_tok_encode.restype = ctypes.c_int32
+            lib.lila_asi_tok_decode.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.c_uint32,
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+            ]
+            lib.lila_asi_tok_decode.restype = ctypes.c_int32
 
         self._supports_e05 = bool(
             hasattr(lib, "asi_grammar_create")
@@ -1200,8 +1440,6 @@ class AsiRuntime:
             vis_end = self.tokenizer.vocab.get("<|vision_end|>")
             im_end = self.tokenizer.vocab.get("<|im_end|>")
             eot = self.tokenizer.vocab.get("<|endoftext|>", self.tokenizer.eos_token_id)
-            if vis_start is None or vis_end is None or im_end is None:
-                raise RuntimeError("Model tokenizer lacks Qwen3.5 vision/chat special tokens")
 
             self._lib.lila_asi_session_reset(self._session)
             self._session_token_ids = []
@@ -1226,11 +1464,12 @@ class AsiRuntime:
             rope_pos += len(prefix_ids)
 
             for img in images:
-                vs_arr = (ctypes.c_int32 * 1)(vis_start)
-                if self._lib.lila_asi_eval_batch(self._session, vs_arr, 1, kv_pos, self._logits) != 0:
-                    raise RuntimeError("Failed evaluating <|vision_start|>")
-                kv_pos += 1
-                rope_pos += 1
+                if vis_start is not None:
+                    vs_arr = (ctypes.c_int32 * 1)(vis_start)
+                    if self._lib.lila_asi_eval_batch(self._session, vs_arr, 1, kv_pos, self._logits) != 0:
+                        raise RuntimeError("Failed evaluating <|vision_start|>")
+                    kv_pos += 1
+                    rope_pos += 1
 
                 if adaptive and self._vision_controller is not None:
                     res = self._vision_controller.inspect(
@@ -1289,11 +1528,12 @@ class AsiRuntime:
                     kv_pos += n_tok
                     rope_pos = next_rope
 
-                ve_arr = (ctypes.c_int32 * 1)(vis_end)
-                if self._lib.lila_asi_eval_batch(self._session, ve_arr, 1, kv_pos, self._logits) != 0:
-                    raise RuntimeError("Failed evaluating <|vision_end|>")
-                kv_pos += 1
-                rope_pos += 1
+                if vis_end is not None:
+                    ve_arr = (ctypes.c_int32 * 1)(vis_end)
+                    if self._lib.lila_asi_eval_batch(self._session, ve_arr, 1, kv_pos, self._logits) != 0:
+                        raise RuntimeError("Failed evaluating <|vision_end|>")
+                    kv_pos += 1
+                    rope_pos += 1
 
             tail_str = f"{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
             tail_ids = self.tokenizer.encode(
@@ -1320,7 +1560,7 @@ class AsiRuntime:
                         ctypes.byref(self._rng),
                     )
                 )
-                if nxt < 0 or nxt in (im_end, eot):
+                if nxt < 0 or nxt == eot or (im_end is not None and nxt == im_end):
                     break
                 gen_ids.append(nxt)
                 chunks.append(inc_dec.decode_token(nxt, final=False))
@@ -1335,12 +1575,119 @@ class AsiRuntime:
                 "evidence_ledger": ledger_records,
             }
 
+    def create_embd_completion(
+        self,
+        prompt: str,
+        embds: object,
+        *,
+        system_prompt: Optional[str] = None,
+        max_tokens: int = 32,
+        temperature: float = 0.0,
+    ) -> Dict[str, Any]:
+        """Inject arbitrary float32 (n_tokens, hidden_size) embeddings in 1D RoPE space (zero .asiv)."""
+        import numpy as np
+
+        if not self._supports_multimodal:
+            raise RuntimeError("Loaded liblila_asi.so does not expose multimodal eval_embd ABI")
+        arr_embd = np.ascontiguousarray(embds, dtype=np.float32)
+        if arr_embd.ndim != 2 or arr_embd.shape[0] <= 0 or arr_embd.shape[1] != int(self._cfg.hidden_size):
+            raise ValueError(
+                f"Expected embds shape (N, {self._cfg.hidden_size}), got {tuple(arr_embd.shape)}"
+            )
+
+        with self._lock:
+            if not self._session or not self._model:
+                raise RuntimeError("AsiRuntime is closed")
+            im_end = self.tokenizer.vocab.get("<|im_end|>")
+            eot = self.tokenizer.vocab.get("<|endoftext|>", self.tokenizer.eos_token_id)
+
+            self._lib.lila_asi_session_reset(self._session)
+            self._session_token_ids = []
+            kv_pos = 0
+            rope_pos = 0
+
+            if system_prompt:
+                sys_ids = self._encode_message_tokens("system", system_prompt, close_message=True)
+                if sys_ids:
+                    sys_arr = (ctypes.c_int32 * len(sys_ids))(*sys_ids)
+                    if self._lib.lila_asi_eval_batch(self._session, sys_arr, len(sys_ids), kv_pos, self._logits) != 0:
+                        raise RuntimeError("Failed evaluating system prompt")
+                    kv_pos += len(sys_ids)
+                    rope_pos += len(sys_ids)
+
+            prefix_ids = self.tokenizer.encode("<|im_start|>user\n", allow_special=("<|im_start|>",))
+            if prefix_ids:
+                p_arr = (ctypes.c_int32 * len(prefix_ids))(*prefix_ids)
+                if self._lib.lila_asi_eval_batch(self._session, p_arr, len(prefix_ids), kv_pos, self._logits) != 0:
+                    raise RuntimeError("Failed evaluating user header")
+                kv_pos += len(prefix_ids)
+                rope_pos += len(prefix_ids)
+
+            n_tok = int(arr_embd.shape[0])
+            flat = arr_embd.reshape(-1)
+            rc = self._lib.lila_asi_eval_embd(
+                self._session,
+                flat.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                n_tok,
+                kv_pos,
+                None,
+                None,
+                0,
+                rope_pos + n_tok,
+                None,
+                None,
+            )
+            if rc != 0:
+                raise RuntimeError(f"lila_asi_eval_embd failed with rc={rc}")
+            kv_pos += n_tok
+            rope_pos += n_tok
+
+            tail_str = f"\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+            tail_ids = self.tokenizer.encode(
+                tail_str,
+                allow_special=("<|im_end|>", "<|im_start|>", "<think>", "</think>"),
+            )
+            tail_arr = (ctypes.c_int32 * len(tail_ids))(*tail_ids)
+            if self._lib.lila_asi_eval_batch(self._session, tail_arr, len(tail_ids), kv_pos, self._logits) != 0:
+                raise RuntimeError("Failed evaluating text suffix")
+            kv_pos += len(tail_ids)
+
+            gen_ids: List[int] = []
+            inc_dec = IncrementalBpeUtf8Decoder(self.tokenizer)
+            chunks: List[str] = []
+            for _ in range(max_tokens):
+                nxt = int(
+                    self._lib.lila_asi_sample(
+                        self._logits,
+                        self._cfg.vocab_size,
+                        float(temperature),
+                        20,
+                        0.95,
+                        ctypes.byref(self._rng),
+                    )
+                )
+                if nxt < 0 or nxt == eot or (im_end is not None and nxt == im_end):
+                    break
+                gen_ids.append(nxt)
+                chunks.append(inc_dec.decode_token(nxt, final=False))
+                if self._lib.lila_asi_eval_token(self._session, nxt, kv_pos, self._logits) != 0:
+                    break
+                kv_pos += 1
+            chunks.append(inc_dec.flush())
+            return {
+                "text": "".join(chunks).strip(),
+                "tokens": gen_ids,
+            }
+
     def close(self) -> None:
         self._cached_prefix_ids = None
         self._cached_prefix_text = None
         self._session_token_ids = []
         self.close_vision()
         self._free_e05_locked()
+        tok = getattr(self, "tokenizer", None)
+        if tok is not None and hasattr(tok, "close"):
+            tok.close()
         if getattr(self, "_session", None):
             self._lib.lila_asi_session_free(self._session)
             self._session = None
@@ -1915,6 +2262,7 @@ class AsiRuntime:
                 repeat_penalty = 1.12
             skip_penalty_ids = {eos, im_end_id, think_open_id, think_close_id, tc_open_id}
             vocab_cap = int(getattr(self._cfg, "vocab_size", 0) or 0)
+            t_dec0 = time.monotonic()
             try:
                 while n_emitted < max_tokens:
                     if cancel_event is not None and cancel_event.is_set():
@@ -2124,9 +2472,49 @@ class AsiRuntime:
                 if e05_ready:
                     self._lib.e05_hook_set_skip_lm_head(0)
                     self._lib.e05_hook_configure(0, None, V, H)
+                self._record_asi_telemetry(len(prompt_ids), n_emitted, (time.monotonic() - t_dec0) * 1000.0)
             tail = inc_decoder.flush()
             if tail:
                 yield {"choices": [{"delta": {"content": tail}}]}
+
+    def _record_asi_telemetry(self, prompt_tokens: int, gen_tokens: int, decode_ms: float) -> None:
+        try:
+            metrics_path = os.environ.get("ASI_TELEMETRY_FILE", "").strip() or os.path.join(
+                os.path.expanduser("~"), ".local", "share", "lila", "asi_metrics.jsonl"
+            )
+            os.makedirs(os.path.dirname(metrics_path), exist_ok=True)
+            model_name = os.path.basename(str(getattr(self, "model_path", "unknown")))
+            dec_tps = (gen_tokens * 1000.0 / decode_ms) if decode_ms > 0.0 and gen_tokens > 0 else 0.0
+            rss_mib = 0.0
+            try:
+                with open("/proc/self/status", "r", encoding="utf-8") as sf:
+                    for ln in sf:
+                        if ln.startswith("VmRSS:"):
+                            rss_mib = float(ln.split()[1]) / 1024.0
+                            break
+            except OSError:
+                pass
+            entry = {
+                "version": "2.7",
+                "timestamp": round(time.time(), 3),
+                "source": "lila_daemon",
+                "model": model_name,
+                "mode": resolve_asi_mode(),
+                "prompt_tokens": int(prompt_tokens),
+                "gen_tokens": int(gen_tokens),
+                "load_ms": 0.0,
+                "prefill_ms": 0.0,
+                "prefill_tps": 0.0,
+                "decode_ms": round(decode_ms, 2),
+                "decode_tps": round(dec_tps, 2),
+                "rss_mib": round(rss_mib, 2),
+                "pin_mode": "mmap",
+                "pinned_mb": 0.0,
+            }
+            with open(metrics_path, "a", encoding="utf-8") as mf:
+                mf.write(json.dumps(entry, separators=(",", ":")) + "\n")
+        except Exception:
+            pass
 
     def cp_fork(self, label: Optional[str] = None) -> int:
         """Anchor (E06): Fork a Copy-on-Write checkpoint slot of the current session state."""
@@ -2302,47 +2690,6 @@ class AsiRuntime:
                 max_tokens=max_tokens,
                 temperature=temperature,
                 n_threads=int(getattr(self, "_n_threads", 2) or 2),
-                adaptive=bool(kwargs.get("adaptive", False)),
-            )
-            text = str(mm_res.get("text", ""))
-            if stream:
-                def _one_chunk() -> Iterator[Dict]:
-                    yield {"choices": [{"delta": {"content": text}}]}
-                return _one_chunk()
-            return {"choices": [{"message": {"role": "assistant", "content": text}}], "multimodal": mm_res}
-
-        mm_images: List[object] = []
-        mm_texts: List[str] = []
-        for m in messages:
-            content = m.get("content", "")
-            if isinstance(content, list):
-                part_texts: List[str] = []
-                for part in content:
-                    if not isinstance(part, dict):
-                        continue
-                    ptype = part.get("type")
-                    if ptype == "text":
-                        txt = str(part.get("text", ""))
-                        if txt:
-                            part_texts.append(txt)
-                    elif ptype == "image_url":
-                        img_obj = part.get("image_url")
-                        url = img_obj.get("url", "") if isinstance(img_obj, dict) else str(img_obj or "")
-                        if url:
-                            mm_images.append(self._decode_image_url_to_rgb(url))
-                if part_texts:
-                    mm_texts.append("\n".join(part_texts))
-            elif isinstance(content, str) and content:
-                mm_texts.append(content)
-
-        if mm_images:
-            if self._vision_session is None:
-                raise RuntimeError("Multimodal image_url supplied cleanly, but no .asiv vision sidecar is attached")
-            mm_res = self.create_multimodal_completion(
-                prompt="\n".join(mm_texts).strip(),
-                images=mm_images,
-                max_tokens=max_tokens,
-                temperature=temperature,
                 adaptive=bool(kwargs.get("adaptive", False)),
             )
             text = str(mm_res.get("text", ""))

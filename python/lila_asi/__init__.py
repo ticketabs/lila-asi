@@ -1,5 +1,5 @@
 """
-lila_asi — Standalone Python SDK for Lila ASI v2.6 Cartridges (.asi + .asiv Universal Vision)
+lila_asi — Standalone Python SDK for Lila ASI v2.7 Cartridges (.asi + .asiv Universal Vision)
 
 Usage:
     from lila_asi import AsiRuntime, convert_gguf_to_asi_v2

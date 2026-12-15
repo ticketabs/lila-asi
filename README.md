@@ -1,4 +1,4 @@
-# Lila ASI v2.6 (`lila-asi`) — Active System Image + Universal `.asiv` Vision Runtime
+# Lila ASI v2.7 (`lila-asi`) — Active System Image + Universal `.asiv` Vision Runtime
 
 `lila-asi` is a standalone C11 + Python inference runtime and cartridge format (`.asi` for LLMs, `.asiv` for vision encoders/projectors) built for fast local CPU inference on **hybrid Gated DeltaNet + Full-Attention** models (`Qwen3.5`, `Qwen3.5-VL`), **dense Transformers** (`Llama`, `Qwen2`, `Qwen3`, `Gemma`), and **Universal ViT / Multimodal Encoders** via declarative `ASIG0001` computation graphs.
 

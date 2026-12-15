@@ -3631,6 +3631,24 @@ static inline float lila_rmsnorm_inv_rms(const float *x, int cols, float eps) {
     return 1.0f / sqrtf((float)(ss / (double)cols) + eps);
 }
 
+static inline void lila_rmsnorm_quantize_q8k(LilaQ8KBlock *dst, const float *x, const float *nw, int cols, float eps) {
+    float inv = lila_rmsnorm_inv_rms(x, cols, eps);
+    float *tmp = (float *)malloc((size_t)cols * sizeof(float));
+    if (!tmp) return;
+    for (int i = 0; i < cols; ++i) tmp[i] = x[i] * inv * (nw ? nw[i] : 1.0f);
+    quantize_vec_q8k(dst, tmp, cols);
+    free(tmp);
+}
+
+static inline void lila_rmsnorm_quantize_q8_64(LilaQ8_64Block *dst, const float *x, const float *nw, int cols, float eps) {
+    float inv = lila_rmsnorm_inv_rms(x, cols, eps);
+    float *tmp = (float *)malloc((size_t)cols * sizeof(float));
+    if (!tmp) return;
+    for (int i = 0; i < cols; ++i) tmp[i] = x[i] * inv * (nw ? nw[i] : 1.0f);
+    quantize_vec_q8_64(dst, tmp, cols);
+    free(tmp);
+}
+
 static inline void lila_rmsnorm_quantize_q8_32x2(LilaQ8_32x2Block *dst, const float *x, const float *w, int cols, float eps) {
     float inv = lila_rmsnorm_inv_rms(x, cols, eps);
     int n_blk = (cols + Q4_0X2_GROUP_SIZE - 1) / Q4_0X2_GROUP_SIZE;
@@ -3799,15 +3817,20 @@ static inline void q4_0x2_dot2_q8_32x2_avx2(const uint8_t *r0, const uint8_t *r1
     const __m256i ones16 = _mm256_set1_epi16(1);
     __m256 a0 = _mm256_setzero_ps();
     __m256 a1 = _mm256_setzero_ps();
-    float b0 = 0.0f, b1 = 0.0f;
+    __m128 vb01 = _mm_setzero_ps();
     for (int b = 0; b < n_blk; ++b) {
         const uint8_t *blk0 = r0 + (size_t)b * Q4_0X2_BLOCK_SIZE;
         const uint8_t *blk1 = r1 + (size_t)b * Q4_0X2_BLOCK_SIZE;
-        uint16_t d00_raw, d01_raw, d10_raw, d11_raw;
-        memcpy(&d00_raw, blk0 + 0, 2); memcpy(&d01_raw, blk0 + 2, 2);
-        memcpy(&d10_raw, blk1 + 0, 2); memcpy(&d11_raw, blk1 + 2, 2);
-        float sw0_0 = _cvtsh_ss(d00_raw), sw0_1 = _cvtsh_ss(d01_raw);
-        float sw1_0 = _cvtsh_ss(d10_raw), sw1_1 = _cvtsh_ss(d11_raw);
+        if (b + 2 < n_blk) {
+            LILA_PREFETCH(blk0 + 2 * Q4_0X2_BLOCK_SIZE);
+            LILA_PREFETCH(blk1 + 2 * Q4_0X2_BLOCK_SIZE);
+        }
+        uint32_t h0, h1;
+        memcpy(&h0, blk0, 4);
+        memcpy(&h1, blk1, 4);
+        uint64_t h01 = (uint64_t)h0 | ((uint64_t)h1 << 32);
+        __m128 s01 = _mm_cvtph_ps(_mm_cvtsi64_si128((long long)h01));
+
         const LilaQ8_32x2Block *xb = &qx[b];
         __m256i x_lo = _mm256_load_si256((const __m256i *)xb->qs_lo);
         __m256i x_hi = _mm256_load_si256((const __m256i *)xb->qs_hi);
@@ -3821,16 +3844,172 @@ static inline void q4_0x2_dot2_q8_32x2_avx2(const uint8_t *r0, const uint8_t *r1
             _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(wb1, mask_lo), x_lo), ones16),
             _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(wb1, 4), mask_lo), x_hi), ones16));
 
-        __m256 vs0 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_set1_ps(sw0_0 * xb->d0)), _mm_set1_ps(sw0_1 * xb->d1), 1);
-        __m256 vs1 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_set1_ps(sw1_0 * xb->d0)), _mm_set1_ps(sw1_1 * xb->d1), 1);
+        __m128 xd = _mm_set_ps(xb->d1, xb->d0, xb->d1, xb->d0);
+        __m128 vbias = _mm_set_ps(xb->bias1, xb->bias0, xb->bias1, xb->bias0);
+        __m128 fs01 = _mm_mul_ps(s01, xd);
+        vb01 = _mm_fmadd_ps(s01, vbias, vb01);
+
+        __m256 vs0 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_shuffle_ps(fs01, fs01, _MM_SHUFFLE(0,0,0,0))),
+                                          _mm_shuffle_ps(fs01, fs01, _MM_SHUFFLE(1,1,1,1)), 1);
+        __m256 vs1 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_shuffle_ps(fs01, fs01, _MM_SHUFFLE(2,2,2,2))),
+                                          _mm_shuffle_ps(fs01, fs01, _MM_SHUFFLE(3,3,3,3)), 1);
         a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), vs0, a0);
         a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), vs1, a1);
-        b0 += sw0_0 * xb->bias0 + sw0_1 * xb->bias1;
-        b1 += sw1_0 * xb->bias0 + sw1_1 * xb->bias1;
     }
-    *out0 = lila_hsum_f32_avx2(a0) + b0;
-    *out1 = lila_hsum_f32_avx2(a1) + b1;
+    float b01_arr[4];
+    _mm_storeu_ps(b01_arr, vb01);
+    *out0 = lila_hsum_f32_avx2(a0) + (b01_arr[0] + b01_arr[1]);
+    *out1 = lila_hsum_f32_avx2(a1) + (b01_arr[2] + b01_arr[3]);
 }
+
+static inline void q4_0x2_dot4_q8_32x2_avx2(const uint8_t *r0, const uint8_t *r1,
+                                            const uint8_t *r2, const uint8_t *r3,
+                                            const LilaQ8_32x2Block *qx, int n_blk,
+                                            float *out0, float *out1,
+                                            float *out2, float *out3) {
+    const __m256i mask_lo = _mm256_set1_epi8(0x0F);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps();
+    __m128 vb01 = _mm_setzero_ps();
+    __m128 vb23 = _mm_setzero_ps();
+    for (int b = 0; b < n_blk; ++b) {
+        const uint8_t *blk0 = r0 + (size_t)b * Q4_0X2_BLOCK_SIZE;
+        const uint8_t *blk1 = r1 + (size_t)b * Q4_0X2_BLOCK_SIZE;
+        const uint8_t *blk2 = r2 + (size_t)b * Q4_0X2_BLOCK_SIZE;
+        const uint8_t *blk3 = r3 + (size_t)b * Q4_0X2_BLOCK_SIZE;
+        if (b + 2 < n_blk) {
+            LILA_PREFETCH(blk0 + 2 * Q4_0X2_BLOCK_SIZE);
+            LILA_PREFETCH(blk1 + 2 * Q4_0X2_BLOCK_SIZE);
+            LILA_PREFETCH(blk2 + 2 * Q4_0X2_BLOCK_SIZE);
+            LILA_PREFETCH(blk3 + 2 * Q4_0X2_BLOCK_SIZE);
+        }
+
+        const LilaQ8_32x2Block *xb = &qx[b];
+        __m256i x_lo = _mm256_load_si256((const __m256i *)xb->qs_lo);
+        __m256i x_hi = _mm256_load_si256((const __m256i *)xb->qs_hi);
+        __m128 xd = _mm_set_ps(xb->d1, xb->d0, xb->d1, xb->d0);
+        __m128 vbias = _mm_set_ps(xb->bias1, xb->bias0, xb->bias1, xb->bias0);
+
+        uint32_t h0, h1, h2, h3;
+        memcpy(&h0, blk0, 4); memcpy(&h1, blk1, 4);
+        memcpy(&h2, blk2, 4); memcpy(&h3, blk3, 4);
+        __m128 s01 = _mm_cvtph_ps(_mm_cvtsi64_si128((long long)((uint64_t)h0 | ((uint64_t)h1 << 32))));
+        __m128 s23 = _mm_cvtph_ps(_mm_cvtsi64_si128((long long)((uint64_t)h2 | ((uint64_t)h3 << 32))));
+        __m128 fs01 = _mm_mul_ps(s01, xd);
+        __m128 fs23 = _mm_mul_ps(s23, xd);
+        vb01 = _mm_fmadd_ps(s01, vbias, vb01);
+        vb23 = _mm_fmadd_ps(s23, vbias, vb23);
+
+        __m256i wb0 = _mm256_loadu_si256((const __m256i *)(blk0 + 4));
+        __m256i wb1 = _mm256_loadu_si256((const __m256i *)(blk1 + 4));
+        __m256i wb2 = _mm256_loadu_si256((const __m256i *)(blk2 + 4));
+        __m256i wb3 = _mm256_loadu_si256((const __m256i *)(blk3 + 4));
+
+        __m256i p0 = _mm256_add_epi32(
+            _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(wb0, mask_lo), x_lo), ones16),
+            _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(wb0, 4), mask_lo), x_hi), ones16));
+        __m256i p1 = _mm256_add_epi32(
+            _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(wb1, mask_lo), x_lo), ones16),
+            _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(wb1, 4), mask_lo), x_hi), ones16));
+        __m256i p2 = _mm256_add_epi32(
+            _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(wb2, mask_lo), x_lo), ones16),
+            _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(wb2, 4), mask_lo), x_hi), ones16));
+        __m256i p3 = _mm256_add_epi32(
+            _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(wb3, mask_lo), x_lo), ones16),
+            _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(wb3, 4), mask_lo), x_hi), ones16));
+
+        __m256 vs0 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_shuffle_ps(fs01, fs01, _MM_SHUFFLE(0,0,0,0))),
+                                          _mm_shuffle_ps(fs01, fs01, _MM_SHUFFLE(1,1,1,1)), 1);
+        __m256 vs1 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_shuffle_ps(fs01, fs01, _MM_SHUFFLE(2,2,2,2))),
+                                          _mm_shuffle_ps(fs01, fs01, _MM_SHUFFLE(3,3,3,3)), 1);
+        __m256 vs2 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_shuffle_ps(fs23, fs23, _MM_SHUFFLE(0,0,0,0))),
+                                          _mm_shuffle_ps(fs23, fs23, _MM_SHUFFLE(1,1,1,1)), 1);
+        __m256 vs3 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_shuffle_ps(fs23, fs23, _MM_SHUFFLE(2,2,2,2))),
+                                          _mm_shuffle_ps(fs23, fs23, _MM_SHUFFLE(3,3,3,3)), 1);
+
+        a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), vs0, a0);
+        a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), vs1, a1);
+        a2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p2), vs2, a2);
+        a3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p3), vs3, a3);
+    }
+    float b01_arr[4], b23_arr[4];
+    _mm_storeu_ps(b01_arr, vb01);
+    _mm_storeu_ps(b23_arr, vb23);
+    *out0 = lila_hsum_f32_avx2(a0) + (b01_arr[0] + b01_arr[1]);
+    *out1 = lila_hsum_f32_avx2(a1) + (b01_arr[2] + b01_arr[3]);
+    *out2 = lila_hsum_f32_avx2(a2) + (b23_arr[0] + b23_arr[1]);
+    *out3 = lila_hsum_f32_avx2(a3) + (b23_arr[2] + b23_arr[3]);
+}
+
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+static inline void q4_0x2_dot8_q8_32x2_avx512(const uint8_t *r0, const uint8_t *r1,
+                                              const uint8_t *r2, const uint8_t *r3,
+                                              const uint8_t *r4, const uint8_t *r5,
+                                              const uint8_t *r6, const uint8_t *r7,
+                                              const LilaQ8_32x2Block *qx, int n_blk,
+                                              float *out_base) {
+    const __m256i mask_lo = _mm256_set1_epi8(0x0F);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    __m256 a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps();
+    __m256 a6 = _mm256_setzero_ps(), a7 = _mm256_setzero_ps();
+    __m128 vb01 = _mm_setzero_ps(), vb23 = _mm_setzero_ps();
+    __m128 vb45 = _mm_setzero_ps(), vb67 = _mm_setzero_ps();
+    for (int b = 0; b < n_blk; ++b) {
+        size_t boff = (size_t)b * Q4_0X2_BLOCK_SIZE;
+        const uint8_t *p[8] = { r0 + boff, r1 + boff, r2 + boff, r3 + boff,
+                                r4 + boff, r5 + boff, r6 + boff, r7 + boff };
+        if (b + 2 < n_blk) {
+            for (int k = 0; k < 8; ++k) LILA_PREFETCH(p[k] + 2 * Q4_0X2_BLOCK_SIZE);
+        }
+        const LilaQ8_32x2Block *xb = &qx[b];
+        __m256i x_lo = _mm256_load_si256((const __m256i *)xb->qs_lo);
+        __m256i x_hi = _mm256_load_si256((const __m256i *)xb->qs_hi);
+        __m128 xd = _mm_set_ps(xb->d1, xb->d0, xb->d1, xb->d0);
+        __m128 vbias = _mm_set_ps(xb->bias1, xb->bias0, xb->bias1, xb->bias0);
+        uint32_t h[8];
+        for (int k = 0; k < 8; ++k) memcpy(&h[k], p[k], 4);
+        __m128 s01 = _mm_cvtph_ps(_mm_cvtsi64_si128((long long)((uint64_t)h[0] | ((uint64_t)h[1] << 32))));
+        __m128 s23 = _mm_cvtph_ps(_mm_cvtsi64_si128((long long)((uint64_t)h[2] | ((uint64_t)h[3] << 32))));
+        __m128 s45 = _mm_cvtph_ps(_mm_cvtsi64_si128((long long)((uint64_t)h[4] | ((uint64_t)h[5] << 32))));
+        __m128 s67 = _mm_cvtph_ps(_mm_cvtsi64_si128((long long)((uint64_t)h[6] | ((uint64_t)h[7] << 32))));
+        vb01 = _mm_fmadd_ps(s01, vbias, vb01);
+        vb23 = _mm_fmadd_ps(s23, vbias, vb23);
+        vb45 = _mm_fmadd_ps(s45, vbias, vb45);
+        vb67 = _mm_fmadd_ps(s67, vbias, vb67);
+        __m128 fs01 = _mm_mul_ps(s01, xd), fs23 = _mm_mul_ps(s23, xd);
+        __m128 fs45 = _mm_mul_ps(s45, xd), fs67 = _mm_mul_ps(s67, xd);
+        __m256 *accs[8] = { &a0, &a1, &a2, &a3, &a4, &a5, &a6, &a7 };
+        __m128 fss[4] = { fs01, fs23, fs45, fs67 };
+        for (int k = 0; k < 8; ++k) {
+            __m256i wb = _mm256_loadu_si256((const __m256i *)(p[k] + 4));
+            __m256i pk = _mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(wb, mask_lo), x_lo), ones16),
+                _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(wb, 4), mask_lo), x_hi), ones16));
+            __m128 fs = fss[k >> 1];
+            __m256 vs = (k & 1)
+                ? _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_shuffle_ps(fs, fs, _MM_SHUFFLE(2,2,2,2))),
+                                       _mm_shuffle_ps(fs, fs, _MM_SHUFFLE(3,3,3,3)), 1)
+                : _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_shuffle_ps(fs, fs, _MM_SHUFFLE(0,0,0,0))),
+                                       _mm_shuffle_ps(fs, fs, _MM_SHUFFLE(1,1,1,1)), 1);
+            *accs[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(pk), vs, *accs[k]);
+        }
+    }
+    float b_arr[16];
+    _mm_storeu_ps(b_arr + 0, vb01);
+    _mm_storeu_ps(b_arr + 4, vb23);
+    _mm_storeu_ps(b_arr + 8, vb45);
+    _mm_storeu_ps(b_arr + 12, vb67);
+    __m256 accs[8] = { a0, a1, a2, a3, a4, a5, a6, a7 };
+    for (int k = 0; k < 8; ++k) {
+        out_base[k] = lila_hsum_f32_avx2(accs[k]) + (b_arr[2 * k] + b_arr[2 * k + 1]);
+    }
+}
+#endif
 
 static inline void q4_0x2_dot_1xB_q8_avx2(const uint8_t *row_ptr,
                                           const LilaQ8_32x2Block *qx_all,
@@ -3892,21 +4071,31 @@ static inline void q4_0x2_matvec_range(float *out, const uint8_t *w, const LilaQ
                                        int start, int end, int n_blk) {
     size_t rb = (size_t)n_blk * Q4_0X2_BLOCK_SIZE;
     int i = start;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    if (asi_cpu_has_avx2_fma_f16c()) {
+        for (; i + 7 < end; i += 8) {
+            const uint8_t *rp = w + (size_t)i * rb;
+            q4_0x2_dot8_q8_32x2_avx512(rp, rp + rb, rp + 2 * rb, rp + 3 * rb,
+                                       rp + 4 * rb, rp + 5 * rb, rp + 6 * rb, rp + 7 * rb,
+                                       qx, n_blk, &out[i]);
+        }
+    }
+#endif
 #if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
     if (asi_cpu_has_avx2_fma_f16c()) {
+        for (; i + 3 < end; i += 4) {
+            const uint8_t *rp = w + (size_t)i * rb;
+            q4_0x2_dot4_q8_32x2_avx2(rp, rp + rb, rp + 2 * rb, rp + 3 * rb,
+                                     qx, n_blk, &out[i], &out[i + 1], &out[i + 2], &out[i + 3]);
+        }
         for (; i + 1 < end; i += 2) {
             const uint8_t *rp = w + (size_t)i * rb;
-            if (i + 3 < end) {
-                lila_prefetch_row(rp + 2 * rb, rb);
-                lila_prefetch_row(rp + 3 * rb, rb);
-            }
             q4_0x2_dot2_q8_32x2_avx2(rp, rp + rb, qx, n_blk, &out[i], &out[i + 1]);
         }
     }
 #endif
     for (; i < end; ++i) {
         const uint8_t *rp = w + (size_t)i * rb;
-        if (i + 2 < end) lila_prefetch_row(rp + 2 * rb, rb);
         out[i] = q4_0x2_dot_q8_32x2_simd(rp, qx, n_blk);
     }
 }

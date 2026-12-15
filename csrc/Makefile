@@ -1,4 +1,4 @@
-# Standalone Makefile for Lila ASI v2.6 C11 Engine (TicketLabs Open-Source Bundle)
+# Standalone Makefile for Lila ASI v2.7 C11 Engine (TicketLabs Open-Source Bundle)
 UNAME_M := $(shell uname -m)
 UNAME_S := $(shell uname -s)
 CC := gcc
